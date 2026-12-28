@@ -1,0 +1,3 @@
+period,platform,version,channel,network,tier,campaign,starts,ready_uv,page_uv,observed_frame_uv,strict_frame_uv,target_uv,mismatch_uv,gap_uv,target_pct
+昨日,Android,1.0,demo,wifi,mid,P1,100,100,100,100,100,100,0,0,100.0
+当前,Android,1.1,demo,wifi,mid,P1,100,95,92,85,84,82,1,1,82.0
