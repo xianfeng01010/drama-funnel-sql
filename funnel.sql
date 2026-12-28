@@ -1,29 +1,19 @@
--- 新客首帧排查 | DuckDB 2.0.1 | 从脚本所在目录执行，覆盖 result 内同名报表
+-- DuckDB 2.0.1 | 单表新客首帧分析。运行后返回一张宽表，不写入源表。
 -- ===== A. 替换区。所有时间按 UTC，默认读取脱敏 CSV，亦可改 FROM 为真实表 =====
 CREATE OR REPLACE TEMP TABLE cfg AS SELECT
  timestamp '2026-12-28 01:00:00' AS t0, timestamp '2026-12-28 01:15:00' AS t1,
  timestamp '2026-12-28 01:18:00' AS asof_ts, -- 实时可改为 timezone('UTC',now())
  30000 AS horizon,120 AS grace_sec,30 AS min_n;
--- 匿名新客标识 uid 必须跨事件稳定。入口表已限定投放新客首次启动，保留无事件者。
-CREATE OR REPLACE TEMP VIEW src_open AS
- SELECT uid,trace_id,opened_at::timestamp AS opened_at,platform,version,channel,network,tier,campaign,target_id
- FROM read_csv('input/opens.csv',all_varchar=true);
--- ms 为相对启动零点的单调时钟毫秒，event_id 重发不变。node 名称在 B 区。
-CREATE OR REPLACE TEMP VIEW src_event AS
- SELECT trace_id,event_id,node,phase,ms::bigint AS ms,coalesce(attempt::int,1) AS attempt,
- error_code,request_id,drama_id,received_at::timestamp AS received_at
- FROM read_csv('input/events.csv',all_varchar=true);
--- 可选。没有对应数据时用空视图，切勿带入样例。
-CREATE OR REPLACE TEMP VIEW src_remote AS
- SELECT request_id,http_status::int AS http_status,remote_ms::bigint AS remote_ms
- FROM read_csv('input/remote.csv',all_varchar=true);
--- SELECT NULL::varchar request_id,NULL::int http_status,NULL::bigint remote_ms WHERE false;
-CREATE OR REPLACE TEMP VIEW src_ads AS
- SELECT click_id,clicked_at::timestamp AS clicked_at,download_at::timestamp AS download_at,
- installed_at::timestamp AS installed_at,first_open_at::timestamp AS first_open_at
- FROM read_csv('input/ads.csv',all_varchar=true);
--- SELECT NULL::varchar click_id,NULL::timestamp clicked_at,NULL::timestamp download_at,
--- NULL::timestamp installed_at,NULL::timestamp first_open_at WHERE false;
+
+-- 唯一数据源。换表时在此将真实字段和事件枚举映射为以下名称。
+-- open/ok 仅代表目标新客首次打开。其他行可不填 uid、opened_at 和分群字段。
+CREATE OR REPLACE TEMP TABLE src_event AS
+ SELECT nullif(uid,'') uid,nullif(trace_id,'') trace_id,event_id,node,phase,
+ ms::bigint AS ms,coalesce(attempt::int,1) AS attempt,error_code,request_id,
+ nullif(drama_id,'') drama_id,nullif(target_id,'') target_id,
+ opened_at::timestamp AS opened_at,received_at::timestamp AS received_at,
+ platform,version,channel,network,tier,campaign
+ FROM read_csv('sample/events.csv',all_varchar=true);
 
 -- ===== B. 顺序里程碑和技术节点字典。按真实路径调整，序号连续，第一步固定入口 =====
 CREATE OR REPLACE TEMP TABLE steps AS SELECT * FROM (VALUES
@@ -47,22 +37,33 @@ CREATE OR REPLACE TEMP TABLE dict AS SELECT * FROM (VALUES
 ) t(id,node,label,domain);
 
 -- ===== C. 入口及事件。等长窗口与昨日同期。拒绝不成熟窗口和重复主键 =====
-SELECT CASE WHEN t1<=t0 OR t1-t0>interval '1 day' OR horizon<=0 OR grace_sec<0
+CREATE OR REPLACE TEMP TABLE check_window AS SELECT CASE WHEN t1<=t0 OR t1-t0>interval '1 day' OR horizon<=0 OR grace_sec<0
  OR t1+(horizon+grace_sec*1000)*interval '1 millisecond'>asof_ts
  THEN error('窗口无效或尚未成熟，请调整 cfg') ELSE 'OK' END FROM cfg;
+
+-- 先去除启动重传，再选每个新客最早的首次启动。入口以外不强求 uid。
+CREATE OR REPLACE TEMP VIEW src_open AS
+ SELECT uid,trace_id,opened_at,platform,version,channel,network,tier,campaign,target_id
+ FROM src_event CROSS JOIN cfg
+ WHERE node='open' AND phase='ok' AND received_at<=asof_ts
+ AND received_at<=opened_at+(horizon+grace_sec*1000)*interval '1 millisecond'
+ QUALIFY row_number() OVER(PARTITION BY uid ORDER BY opened_at,received_at,trace_id)=1;
 CREATE OR REPLACE TEMP TABLE cohort AS
  SELECT o.*,w.period,horizon,opened_at+(horizon+grace_sec*1000)*interval '1 millisecond' cutoff
  FROM src_open o CROSS JOIN cfg CROSS JOIN (VALUES ('当前',0),('昨日',1)) w(period,d)
  WHERE opened_at>=t0-d*interval '1 day' AND opened_at<t1-d*interval '1 day';
-SELECT CASE WHEN count(*)<>count(DISTINCT uid) OR count(*)<>count(DISTINCT trace_id)
+CREATE OR REPLACE TEMP TABLE check_keys AS SELECT CASE WHEN count(*)<>count(DISTINCT uid) OR count(*)<>count(DISTINCT trace_id)
  THEN error('uid 或 trace_id 为空或重复，请先确定新客唯一首次启动') ELSE 'OK' END FROM cohort;
-SELECT CASE WHEN count(*)<>count(DISTINCT request_id) THEN error('对端请求 ID 不唯一') ELSE 'OK' END FROM src_remote;
 CREATE OR REPLACE TEMP TABLE ev AS
  SELECT e.*,c.period,c.horizon FROM src_event e JOIN cohort c USING(trace_id)
  WHERE e.received_at<=c.cutoff AND ms>=0 AND event_id IS NOT NULL
  QUALIFY row_number() OVER(PARTITION BY trace_id,event_id ORDER BY received_at)=1;
 CREATE OR REPLACE TEMP TABLE obs AS SELECT * FROM ev WHERE ms<=horizon;
 
+-- 目标剧可以由同一张表的异步归因埋点补齐。ID 冲突时不猜测。
+CREATE OR REPLACE TEMP TABLE targets AS
+ SELECT trace_id,CASE WHEN count(DISTINCT target_id)=1 THEN min(target_id) END expected_id
+ FROM ev GROUP BY trace_id;
 -- 选择第一次可见正片，后续换剧不能覆盖首播错剧。缺失任一 ID 记不可核验。
 CREATE OR REPLACE TEMP TABLE frames AS
  SELECT trace_id,ms AS frame_ms,drama_id FROM ev WHERE node='frame' AND phase='ok'
@@ -71,7 +72,7 @@ CREATE OR REPLACE TEMP TABLE marks AS
  SELECT trace_id,node,ms FROM obs WHERE phase='ok' AND node NOT IN ('open','frame','target')
  UNION ALL SELECT trace_id,'frame',frame_ms FROM frames JOIN cohort USING(trace_id) WHERE frame_ms<=horizon
  UNION ALL SELECT trace_id,'target',frame_ms FROM frames JOIN cohort USING(trace_id)
- WHERE frame_ms<=horizon AND target_id=drama_id;
+ JOIN targets USING(trace_id) WHERE frame_ms<=horizon AND expected_id=drama_id;
 CREATE OR REPLACE TEMP TABLE path AS
  WITH RECURSIVE p(trace_id,k,ts) AS (
  SELECT trace_id,1,0::bigint FROM cohort
@@ -99,7 +100,7 @@ CREATE OR REPLACE TEMP TABLE spans AS
 
 -- ===== D. 每人只落入一个首个未通过环节。保留原始证据，分类不等于责任 =====
 CREATE OR REPLACE TEMP TABLE last_step AS
- SELECT c.*,p.k,p.ts,f.frame_ms,f.drama_id FROM cohort c JOIN path p USING(trace_id)
+ SELECT c.* EXCLUDE(target_id),t.expected_id AS target_id,p.k,p.ts,f.frame_ms,f.drama_id FROM cohort c JOIN path p USING(trace_id) LEFT JOIN targets t USING(trace_id)
  LEFT JOIN frames f USING(trace_id) QUALIFY row_number() OVER(PARTITION BY c.trace_id ORDER BY k DESC)=1;
 CREATE OR REPLACE TEMP TABLE cases AS
  WITH signals AS (
@@ -110,8 +111,8 @@ CREATE OR REPLACE TEMP TABLE cases AS
  max(ms) FILTER(o.node='background') bg_ms,max(ms) FILTER(o.node='resume') resume_ms
  FROM last_step l LEFT JOIN obs o ON o.trace_id=l.trace_id AND o.ms>=l.ts GROUP BY 1
  ), failed AS (
- SELECT l.trace_id,a.node AS fail_node,a.e AS fail_ms,a.err,a.req,r.http_status,r.remote_ms
- FROM last_step l JOIN spans a USING(trace_id) LEFT JOIN src_remote r ON a.req=r.request_id
+ SELECT l.trace_id,a.node AS fail_node,a.e AS fail_ms,a.err,a.req
+ FROM last_step l JOIN spans a USING(trace_id)
  WHERE a.ok_ms IS NULL AND a.e>=l.ts AND a.broken=0
  QUALIFY row_number() OVER(PARTITION BY l.trace_id ORDER BY a.e DESC,a.node)=1
  ), gaps AS (
@@ -120,14 +121,14 @@ CREATE OR REPLACE TEMP TABLE cases AS
  )
  SELECT l.*,s.* EXCLUDE(trace_id),f.* EXCLUDE(trace_id),g.trace_id IS NOT NULL AS tracking_gap,
  CASE WHEN k=7 THEN '命中目标剧'
- WHEN k=6 AND (target_id IS NULL OR drama_id IS NULL) THEN '剧集 ID 缺失'
+ WHEN k=6 AND (target_id IS NULL OR drama_id IS NULL) THEN '剧集不可核验'
  WHEN k=6 THEN '首播错剧'
  WHEN tracking_gap THEN '顺序异常或漏报'
  WHEN crash_ms IS NOT NULL THEN 'Crash'
  WHEN kill_ms IS NOT NULL THEN '系统终止'
  WHEN anr_ms IS NOT NULL THEN 'ANR'
  WHEN reject_ms IS NOT NULL THEN '拒绝协议'
- WHEN http_status>=500 THEN '对端记录 5xx'
+ WHEN regexp_full_match(err,'(HTTP_)?5[0-9]{2}') THEN '客户端收到 5xx'
  WHEN err='TIMEOUT' THEN '请求超时'
  WHEN fail_ms IS NOT NULL THEN '节点失败'
  WHEN exit_ms IS NOT NULL THEN '返回或关闭'
@@ -144,7 +145,7 @@ CREATE OR REPLACE TEMP TABLE funnel AS
  count(c.trace_id) total
  FROM (VALUES ('当前'),('昨日')) w(period) CROSS JOIN steps s LEFT JOIN cases c ON c.period=w.period GROUP BY 1,2,3
  ), x AS (SELECT *,lag(uv) OVER(PARTITION BY period ORDER BY k) prev FROM counts)
- SELECT period,k,label,uv,prev-uv lost,gap_uv,round((prev-uv)*100.0/nullif(prev,0),2) loss_pct,
+ SELECT period,k,label,uv,prev,prev-uv lost,gap_uv,round((prev-uv)*100.0/nullif(prev,0),2) loss_pct,
  round(uv*100.0/nullif(total,0),2) cumulative_pct FROM x;
 
 CREATE OR REPLACE TEMP TABLE losses AS
@@ -208,49 +209,56 @@ CREATE OR REPLACE TEMP TABLE dimensions AS
  count(*) FILTER(tracking_gap) gap_uv,round(100.0*target_uv/starts,2) target_pct
  FROM cases GROUP BY 1,2,3,4,5,6,7;
 
--- 上游单独按点击时间、24 小时成熟期统计，非启动人群。缺失下载事件不可解释为没下载。
-SELECT CASE WHEN count(*)<>count(DISTINCT click_id) THEN error('点击 ID 不唯一') ELSE 'OK' END FROM src_ads;
-CREATE OR REPLACE TEMP TABLE ads AS
- WITH a AS (
- SELECT *,clicked_at+interval '24 hours' limit_ts FROM src_ads CROSS JOIN cfg
- WHERE clicked_at>=t0-interval '1 day' AND clicked_at<t1-interval '1 day'
- AND clicked_at+interval '24 hours'<=asof_ts
- ), flags AS (
- SELECT *,download_at BETWEEN clicked_at AND limit_ts dl,installed_at BETWEEN download_at AND limit_ts inst,
- first_open_at BETWEEN installed_at AND limit_ts activated FROM a)
- SELECT count(*) clicks,count(*) FILTER(dl) downloads,count(*) FILTER(dl AND inst) installs,
- count(*) FILTER(dl AND inst AND activated) opened,clicks-downloads no_download_record,
- downloads-installs no_install_record,installs-opened no_open_record FROM flags;
-
 -- 对账：漏斗总损失 = 未命中人数 = 原因合计
-SELECT CASE WHEN EXISTS(SELECT 1 FROM funnel f WHERE f.k>1 AND f.lost<>
+CREATE OR REPLACE TEMP TABLE check_counts AS SELECT CASE WHEN EXISTS(SELECT 1 FROM funnel f WHERE f.k>1 AND f.lost<>
  (SELECT coalesce(sum(uv),0) FROM losses l WHERE l.period=f.period AND l.k=f.k))
  THEN error('流失人数不平') ELSE 'OK' END;
-CREATE OR REPLACE TEMP TABLE overview AS
- WITH by_reason AS (
- SELECT k,reason,sum(uv) n FROM losses WHERE period='当前' GROUP BY 1,2
- ), why AS (
- SELECT k,string_agg(reason||' '||n,'、' ORDER BY n DESC,reason) reasons FROM by_reason GROUP BY 1
- ), durations AS (
- SELECT p.k,round(quantile_cont(p.ts-q.ts,.5),1) p50,round(quantile_cont(p.ts-q.ts,.95),1) p95
+-- ===== F. 唯一结果。技术观测行不重复计算漏斗损失。 =====
+CREATE OR REPLACE TEMP TABLE report AS
+WITH detail_loss AS (
+ SELECT k+1 AS step_no,
+ countif(reason='Crash') AS crash_uv,countif(reason='ANR') AS anr_uv,
+ countif(reason='系统终止') AS kill_uv,countif(reason='拒绝协议') AS reject_uv,
+ countif(reason='返回或关闭') AS back_uv,countif(reason='退后台未返回') AS bg_uv,
+ countif(reason='客户端收到 5xx') AS http_uv,countif(reason='请求超时') AS timeout_uv,
+ countif(reason='节点失败') AS fail_uv,countif(reason='晚到首帧') AS late_uv,
+ countif(reason='首播错剧') AS wrong_uv,countif(reason='剧集不可核验') AS unknown_id_uv,
+ countif(reason='证据不足') AS unknown_uv
+ FROM cases WHERE period='当前' AND k<7 GROUP BY 1
+), durations AS (
+ SELECT p.k,count(*) valid_n,avg(p.ts-q.ts) avg_ms,quantile_cont(p.ts-q.ts,.5) p50,
+ quantile_cont(p.ts-q.ts,.95) p95,quantile_cont(p.ts-q.ts,.99) p99
  FROM path p JOIN path q ON q.trace_id=p.trace_id AND q.k=p.k-1 JOIN cohort c ON c.trace_id=p.trace_id
  WHERE c.period='当前' AND p.k<7 GROUP BY 1
- )
- SELECT a.k AS "序号",a.label AS "环节",a.uv AS "剩余人数",a.lost AS "未通过人数",a.gap_uv AS "其中顺序或漏报异常",
- a.loss_pct AS "环节流失率%",a.cumulative_pct AS "累计转化率%",b.cumulative_pct AS "昨日累计转化率%",
- d.p50 AS "通过者分段P50毫秒",d.p95 AS "通过者分段P95毫秒",w.reasons AS "未通过者主要证据及人数"
- FROM funnel a JOIN funnel b USING(k) LEFT JOIN why w USING(k) LEFT JOIN durations d USING(k)
- WHERE a.period='当前' AND b.period='昨日' ORDER BY a.k;
--- ===== F. 导出。只在受控环境保留明细。 =====
-COPY (SELECT * FROM funnel ORDER BY period DESC,k) TO 'result/01_funnel.csv' (HEADER);
-COPY (SELECT * FROM losses ORDER BY period DESC,k,uv DESC,reason) TO 'result/02_loss.csv' (HEADER);
-COPY (SELECT * FROM compare ORDER BY id) TO 'result/03_perf.csv' (HEADER);
-COPY (SELECT * FROM waiting ORDER BY period DESC,k,from_ms) TO 'result/04_wait.csv' (HEADER);
-COPY (SELECT * FROM dimensions ORDER BY period DESC,starts DESC) TO 'result/05_segments.csv' (HEADER);
-COPY (SELECT * FROM cases WHERE period='当前' AND k<7 ORDER BY k,trace_id) TO 'result/06_cases.csv' (HEADER);
-COPY (SELECT a.*,r.http_status,r.remote_ms FROM tries a JOIN cohort c USING(trace_id)
- LEFT JOIN src_remote r USING(request_id) WHERE c.period='当前' AND a.request_id IS NOT NULL ORDER BY trace_id,b)
- TO 'result/07_requests.csv' (HEADER);
-COPY ads TO 'result/08_ads.csv' (HEADER);
-COPY overview TO 'result/00_overview.csv' (HEADER);
-SELECT * FROM overview ORDER BY 1;
+), waits AS (
+ SELECT k,sum(leave_uv) FILTER(from_ms>=3000) AS waited_exit FROM waiting WHERE period='当前' GROUP BY k
+), reasons AS (
+ SELECT k,string_agg(reason||coalesce('['||fail_node||']','')||' '||uv,'、' ORDER BY uv DESC,reason,fail_node) evidence
+ FROM losses WHERE period='当前' GROUP BY 1
+), business AS (
+ SELECT '业务漏斗' AS "类型",a.k AS "序号",a.label AS "环节",coalesce(a.prev,a.uv) AS "进入人数",
+ a.uv AS "完成人数",a.lost AS "未通过人数",a.loss_pct AS "环节流失率%",
+ a.cumulative_pct AS "累计转化率%",b.cumulative_pct AS "昨日累计转化率%",
+ d.valid_n AS "耗时样本",round(d.avg_ms,1) AS "平均毫秒",round(d.p50,1) AS "P50毫秒",
+ round(d.p95,1) AS "P95毫秒",round(d.p99,1) AS "P99毫秒",r.evidence AS "未通过证据",
+ coalesce(crash_uv,0) AS "崩溃",coalesce(anr_uv,0) AS "无响应",coalesce(kill_uv,0) AS "系统终止",
+ coalesce(reject_uv,0) AS "拒绝协议",coalesce(back_uv,0) AS "返回关闭",coalesce(bg_uv,0) AS "后台未返回",
+ coalesce(http_uv,0) AS "收到5xx",coalesce(timeout_uv,0) AS "请求超时",coalesce(fail_uv,0) AS "其他节点失败",
+ coalesce(late_uv,0) AS "晚到首帧",coalesce(wrong_uv,0) AS "错剧",coalesce(unknown_id_uv,0) AS "剧集不可核验",
+ a.gap_uv AS "漏报或乱序",coalesce(unknown_uv,0) AS "证据不足",w.waited_exit AS "另计等待至少3秒离开",
+ CASE WHEN a.k=1 AND a.uv=0 THEN '窗口无启动记录'
+ WHEN a.gap_uv>0 THEN '检查埋点顺序'
+ WHEN a.prev>=min_n AND b.prev>=min_n AND a.loss_pct-b.loss_pct>=2 THEN '环节流失率上升' END AS "提示"
+ FROM funnel a JOIN funnel b USING(k) CROSS JOIN cfg LEFT JOIN detail_loss l ON l.step_no=a.k
+ LEFT JOIN durations d USING(k) LEFT JOIN reasons r USING(k) LEFT JOIN waits w USING(k)
+ WHERE a.period='当前' AND b.period='昨日'
+)
+SELECT * FROM business
+UNION ALL BY NAME
+SELECT '技术观测' AS "类型",id AS "序号",label AS "环节",reached AS "进入人数",succeeded AS "完成人数",
+ valid_n AS "耗时样本",round(avg_ms,1) AS "平均毫秒",round(p50,1) AS "P50毫秒",
+ round(p95,1) AS "P95毫秒",round(p99,1) AS "P99毫秒",signal AS "提示",domain AS "观测范围",
+ coverage_pct AS "节点到达率%",success_pct AS "节点成功率%",yesterday_pct AS "昨日节点成功率%",
+ round(yesterday_p95,1) AS "昨日P95毫秒",retry_uv AS "重试人数",incomplete AS "配对异常人数"
+FROM compare;
+SELECT * FROM report ORDER BY "类型","序号";
